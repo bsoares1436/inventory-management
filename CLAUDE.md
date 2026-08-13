@@ -55,6 +55,10 @@ npm install && npm run dev
 - `GET /api/dashboard/summary` - All filters
 - `GET /api/demand`, `/api/backlog` - No filters
 - `GET /api/spending/*` - Summary, monthly, categories, transactions
+- `GET /api/reports/quarterly`, `/api/reports/monthly-trends` - All filters
+- `GET|POST /api/restock-orders` - No filters
+- `GET|POST|DELETE|PATCH /api/tasks` - No filters
+- `POST /api/purchase-orders`, `GET /api/purchase-orders/{backlog_item_id}`
 
 ## Common Issues
 1. Use unique keys in v-for (not `index`) - use `sku`, `month`, etc.

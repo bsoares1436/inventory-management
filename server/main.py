@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+from itertools import count
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
@@ -89,6 +91,8 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+    lead_time_days: int
 
 class BacklogItem(BaseModel):
     id: str
@@ -100,6 +104,7 @@ class BacklogItem(BaseModel):
     days_delayed: int
     priority: str
     has_purchase_order: Optional[bool] = False
+    purchase_order_id: Optional[str] = None
 
 class PurchaseOrder(BaseModel):
     id: str
@@ -119,6 +124,55 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockOrderItem(BaseModel):
+    item_sku: str
+    item_name: str
+    quantity: int
+    unit_cost: float
+    lead_time_days: int
+    line_total: float
+
+class RestockOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockOrderItem]
+    status: str
+    budget: float
+    total_value: float
+    lead_time_days: int
+    submitted_date: str
+    expected_delivery: str
+
+class RestockOrderLine(BaseModel):
+    item_sku: str
+    quantity: int
+
+class CreateRestockOrderRequest(BaseModel):
+    budget: float
+    items: List[RestockOrderLine]
+
+class Task(BaseModel):
+    id: int
+    title: str
+    priority: str
+    dueDate: str
+    status: str
+
+class CreateTaskRequest(BaseModel):
+    title: str
+    priority: str = "medium"
+    dueDate: str
+
+# Restock orders submitted during this server run. In-memory only, like the rest
+# of the app's data - a restart clears them.
+submitted_restock_orders: List[dict] = []
+
+# Same for tasks. Ids start at 1000 so they never collide with the mock tasks the
+# client merges in from useAuth, and come from a counter rather than len() so a
+# delete-then-create cannot reuse a live id.
+user_tasks: List[dict] = []
+task_ids = count(1001)
 
 # API endpoints
 @app.get("/")
@@ -166,6 +220,70 @@ def get_demand_forecasts():
     """Get demand forecasts"""
     return demand_forecasts
 
+@app.get("/api/restock-orders", response_model=List[RestockOrder])
+def get_restock_orders():
+    """Get restock orders submitted during this server run"""
+    return submitted_restock_orders
+
+@app.post("/api/restock-orders", response_model=RestockOrder, status_code=201)
+def create_restock_order(request: CreateRestockOrderRequest):
+    """Submit a restock order built from demand forecast recommendations"""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Restock order must contain at least one item")
+
+    forecasts_by_sku = {f["item_sku"]: f for f in demand_forecasts}
+    items = []
+
+    for line in request.items:
+        if line.quantity <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Quantity for {line.item_sku} must be greater than zero"
+            )
+
+        forecast = forecasts_by_sku.get(line.item_sku)
+        if not forecast:
+            raise HTTPException(status_code=400, detail=f"Unknown SKU: {line.item_sku}")
+
+        # Cost and lead time always come from forecast data, never from the client,
+        # so a tampered request cannot invent its own prices.
+        items.append({
+            "item_sku": forecast["item_sku"],
+            "item_name": forecast["item_name"],
+            "quantity": line.quantity,
+            "unit_cost": forecast["unit_cost"],
+            "lead_time_days": forecast["lead_time_days"],
+            "line_total": round(line.quantity * forecast["unit_cost"], 2)
+        })
+
+    total_value = round(sum(item["line_total"] for item in items), 2)
+    if total_value > request.budget:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Order total {total_value} exceeds budget {request.budget}"
+        )
+
+    # The order is complete only when its slowest item lands, so the order-level
+    # lead time is the max across lines, not the sum or the average.
+    lead_time_days = max(item["lead_time_days"] for item in items)
+    submitted_at = datetime.now()
+    sequence = len(submitted_restock_orders) + 1
+
+    order = {
+        "id": f"RST-{sequence}",
+        "order_number": f"RST-{submitted_at.year}-{sequence:04d}",
+        "items": items,
+        "status": "Submitted",
+        "budget": request.budget,
+        "total_value": total_value,
+        "lead_time_days": lead_time_days,
+        "submitted_date": submitted_at.isoformat(timespec="seconds"),
+        "expected_delivery": (submitted_at + timedelta(days=lead_time_days)).isoformat(timespec="seconds")
+    }
+
+    submitted_restock_orders.append(order)
+    return order
+
 @app.get("/api/backlog", response_model=List[BacklogItem])
 def get_backlog():
     """Get backlog items with purchase order status"""
@@ -174,10 +292,94 @@ def get_backlog():
     for item in backlog_items:
         item_dict = dict(item)
         # Check if this backlog item has a purchase order
-        has_po = any(po["backlog_item_id"] == item["id"] for po in purchase_orders)
-        item_dict["has_purchase_order"] = has_po
+        po = next((po for po in purchase_orders if po["backlog_item_id"] == item["id"]), None)
+        item_dict["has_purchase_order"] = po is not None
+        # The PO id is what the UI keys its Create/View PO button off, so send it
+        # too - otherwise a reload shows "Create PO" for an item already covered.
+        item_dict["purchase_order_id"] = po["id"] if po else None
         result.append(item_dict)
     return result
+
+@app.post("/api/purchase-orders", response_model=PurchaseOrder, status_code=201)
+def create_purchase_order(request: CreatePurchaseOrderRequest):
+    """Raise a purchase order against a backlog item"""
+    item = next((b for b in backlog_items if b["id"] == request.backlog_item_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="Backlog item not found")
+
+    if any(po["backlog_item_id"] == item["id"] for po in purchase_orders):
+        raise HTTPException(status_code=400, detail="Backlog item already has a purchase order")
+
+    if request.quantity <= 0:
+        raise HTTPException(status_code=400, detail="Quantity must be greater than zero")
+
+    if request.unit_cost < 0:
+        raise HTTPException(status_code=400, detail="Unit cost cannot be negative")
+
+    if not request.supplier_name.strip():
+        raise HTTPException(status_code=400, detail="Supplier name is required")
+
+    po = {
+        "id": f"PO-{len(purchase_orders) + 1:04d}",
+        "backlog_item_id": request.backlog_item_id,
+        "supplier_name": request.supplier_name.strip(),
+        "quantity": request.quantity,
+        "unit_cost": request.unit_cost,
+        "expected_delivery_date": request.expected_delivery_date,
+        "status": "Pending",
+        "created_date": datetime.now().strftime("%Y-%m-%d"),
+        "notes": request.notes
+    }
+    purchase_orders.append(po)
+    return po
+
+@app.get("/api/purchase-orders/{backlog_item_id}", response_model=PurchaseOrder)
+def get_purchase_order_by_backlog_item(backlog_item_id: str):
+    """Get the purchase order raised against a backlog item"""
+    po = next((po for po in purchase_orders if po["backlog_item_id"] == backlog_item_id), None)
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    return po
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    """Get tasks created during this server run"""
+    return user_tasks
+
+@app.post("/api/tasks", response_model=Task, status_code=201)
+def create_task(request: CreateTaskRequest):
+    """Create a task"""
+    if not request.title.strip():
+        raise HTTPException(status_code=400, detail="Task title is required")
+
+    task = {
+        "id": next(task_ids),
+        "title": request.title.strip(),
+        "priority": request.priority,
+        "dueDate": request.dueDate,
+        "status": "pending"
+    }
+    # Newest first - the client renders the list in the order it arrives.
+    user_tasks.insert(0, task)
+    return task
+
+@app.delete("/api/tasks/{task_id}", response_model=Task)
+def delete_task(task_id: int):
+    """Delete a task"""
+    task = next((t for t in user_tasks if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    user_tasks.remove(task)
+    return task
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: int):
+    """Toggle a task between pending and completed"""
+    task = next((t for t in user_tasks if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task["status"] = "pending" if task["status"] == "completed" else "completed"
+    return task
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(

@@ -259,7 +259,7 @@ export default {
   width: 100%;
   height: 6px;
   border-radius: 3px;
-  background: #e2e8f0;
+  background: var(--surface-3);
   outline: none;
   -webkit-appearance: none;
   appearance: none;
@@ -273,7 +273,7 @@ export default {
   height: 20px;
   border-radius: 50%;
   background: #2563eb;
-  border: 2px solid #ffffff;
+  border: 2px solid var(--surface);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
   cursor: pointer;
 }
@@ -283,7 +283,7 @@ export default {
   height: 20px;
   border-radius: 50%;
   background: #2563eb;
-  border: 2px solid #ffffff;
+  border: 2px solid var(--surface);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
   cursor: pointer;
 }
@@ -298,7 +298,7 @@ export default {
   justify-content: space-between;
   margin-top: 0.625rem;
   font-size: 0.813rem;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .place-order-btn {
@@ -318,7 +318,7 @@ export default {
 }
 
 .place-order-btn:disabled {
-  background: #cbd5e1;
+  background: var(--surface-4);
   cursor: not-allowed;
 }
 
@@ -336,7 +336,7 @@ export default {
 .empty-state {
   text-align: center;
   padding: 2.5rem;
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 0.938rem;
 }
 
